@@ -1,0 +1,313 @@
+#include <Wire.h>
+#include "MAX30105.h"
+#include "heartRate.h"
+
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <UniversalTelegramBot.h>
+
+// ================= MAX30102 =================
+MAX30105 maxSensor;
+
+const byte RATE_SIZE = 4;
+byte rates[RATE_SIZE];
+byte rateSpot = 0;
+
+long lastBeat = 0;
+
+float beatsPerMinute;
+int beatAvg = 0;
+
+// ================= MPU6050 =================
+#define MPU_ADDR 0x68
+int16_t lastAx = 0;
+int16_t lastAy = 0;
+int16_t lastAz = 0;
+
+// ================= WIFI =================
+const char* ssid = "nama";
+const char* password = "passwifi";
+
+#define BOT_TOKEN "kodetoketelegram"
+String CHAT_ID = "IDtele";
+
+WiFiClientSecure client;
+UniversalTelegramBot bot(BOT_TOKEN, client);
+
+unsigned long lastAlert = 0;
+long deltaTotal = 0;
+unsigned long lastTelegramCheck = 0;
+
+void handleNewMessages(int numNewMessages)
+{
+  for (int i = 0; i < numNewMessages; i++)
+  {
+    String text = bot.messages[i].text;
+
+    if(text == "/bpm")
+    {
+      bot.sendMessage(
+        CHAT_ID,
+        "🫀 BPM Saat Ini: " + String(beatAvg),
+        ""
+      );
+    }
+
+    if(text == "/delta")
+    {
+      bot.sendMessage(
+        CHAT_ID,
+        "📊 DELTA Saat Ini: " + String(deltaTotal),
+        ""
+      );
+    }
+
+    if(text == "/status")
+    {
+      String pesan =
+        "✅ Sistem Monitoring Aktif\n\n"
+        "🫀 BPM: " + String(beatAvg) + "\n"
+        "📊 DELTA: " + String(deltaTotal);
+
+      bot.sendMessage(
+        CHAT_ID,
+        pesan,
+        ""
+      );
+    }
+  }
+}
+
+void setup() {
+
+  Serial.begin(115200);
+  delay(2000);
+
+  Wire.begin(8, 9);
+  Wire.setClock(100000);
+
+  // ===== WIFI =====
+  Serial.print("Connecting WiFi");
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  Serial.println();
+  Serial.println("WiFi Connected");
+
+  client.setInsecure();
+
+  bot.sendMessage(
+    CHAT_ID,
+    "✅ Sistem Monitoring Aktif",
+    ""
+  );
+
+  // ===== SCAN I2C =====
+  Serial.println("=== SCAN I2C ===");
+
+  for (byte addr = 1; addr < 127; addr++) {
+
+    Wire.beginTransmission(addr);
+
+    if (Wire.endTransmission() == 0) {
+
+      Serial.print("Found: 0x");
+      Serial.println(addr, HEX);
+    }
+  }
+
+  Serial.println("==============");
+
+  // ===== MAX30102 =====
+  if (maxSensor.begin(Wire, I2C_SPEED_STANDARD)) {
+
+    Serial.println("MAX30102 OK");
+
+   maxSensor.setup(
+  60,    // LED brightness
+  4,     // sample average
+  2,     // LED mode
+  100,   // sample rate
+  411,   // pulse width
+  4096   // ADC range
+);
+
+maxSensor.setPulseAmplitudeRed(0x1F);
+maxSensor.setPulseAmplitudeGreen(0);
+
+  } else {
+
+    Serial.println("MAX30102 GAGAL");
+  }
+
+  // ===== MPU6050 =====
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x6B);
+  Wire.write(0);
+
+  byte err = Wire.endTransmission();
+
+  Serial.print("MPU Wake Error: ");
+  Serial.println(err);
+}
+
+void loop() {
+  
+  
+
+  // ================= MAX30102 =================
+  long ir = maxSensor.getIR();
+
+  Serial.print("IR=");
+  Serial.print(ir);
+
+  if (checkForBeat(ir))
+  {
+    long delta = millis() - lastBeat;
+    lastBeat = millis();
+
+    beatsPerMinute = 60 / (delta / 1000.0);
+
+    if (beatsPerMinute > 20 &&
+        beatsPerMinute < 255)
+    {
+      rates[rateSpot++] = (byte)beatsPerMinute;
+      rateSpot %= RATE_SIZE;
+
+      beatAvg = 0;
+
+      for (byte i = 0; i < RATE_SIZE; i++)
+      {
+        beatAvg += rates[i];
+      }
+
+      beatAvg /= RATE_SIZE;
+
+      Serial.print(" BPM=");
+      Serial.print(beatAvg);
+    }
+  }
+
+  // ================= MPU6050 =================
+  // ===== MPU6050 =====
+int16_t ax = 0;
+int16_t ay = 0;
+int16_t az = 0;
+
+Wire.beginTransmission(MPU_ADDR);
+Wire.write(0x3B);
+Wire.endTransmission(false);
+
+int bytes = Wire.requestFrom(MPU_ADDR, 6);
+
+if (bytes == 6)
+{
+  ax = (Wire.read() << 8) | Wire.read();
+  ay = (Wire.read() << 8) | Wire.read();
+  az = (Wire.read() << 8) | Wire.read();
+  if(ax == 0 && ay == 0 && az == 0)
+{
+    return;
+}
+
+  Serial.print("AX=");
+  Serial.print(ax);
+
+  Serial.print(" AY=");
+  Serial.print(ay);
+
+  Serial.print(" AZ=");
+  Serial.print(az);
+  static bool firstRead = true;
+
+if(firstRead)
+{
+    lastAx = ax;
+    lastAy = ay;
+    lastAz = az;
+    firstRead = false;
+
+    Serial.println(" Kalibrasi Awal");
+    return;
+}
+
+ long magnitude =
+sqrt(
+(long)ax * ax +
+(long)ay * ay +
+(long)az * az
+);
+
+static long lastMagnitude = 0;
+
+deltaTotal =
+abs(magnitude - lastMagnitude);
+
+lastMagnitude = magnitude;
+
+Serial.print(" MAG=");
+Serial.print(magnitude);
+
+Serial.print(" DELTA=");
+Serial.print(deltaTotal);
+if(deltaTotal > 5000)
+{
+    Serial.println("SPIKE");
+    return;
+}
+  // ===== DETEKSI JATUH =====
+ // ===== DETEKSI JATUH =====
+static int fallCount = 0;
+
+if(deltaTotal > 4000)
+{
+   fallCount++;
+}
+else
+{
+   fallCount = 0;
+}
+
+if(fallCount >= 2 &&
+   millis() - lastAlert > 30000)
+{
+    lastAlert = millis();
+
+    Serial.print(" | JATUH!");
+
+    String pesan =
+      "⚠️ TERDETEKSI JATUH!\n\n"
+      "🫀 BPM: " + String(beatAvg) + "\n"
+      "📊 DELTA: " + String(deltaTotal);
+
+    bool sukses =
+      bot.sendMessage(
+        CHAT_ID,
+        pesan,
+        ""
+      );
+
+    if (sukses)
+      Serial.print(" | TELEGRAM OK");
+    else
+      Serial.print(" | TELEGRAM GAGAL");
+
+    fallCount = 0;
+}
+
+  } else {
+
+    Serial.print(" MPU_FAIL");
+  }
+
+  Serial.println();
+
+  delay(20);
+}
